@@ -1,35 +1,26 @@
 # =============================================================================
-# 24/7 VPS (IPv4) — Pterodactyl Panel + Wings — NO INSTALLER
+# 24/7 VPS (IPv4) — Pterodactyl Panel + Wings — NO INSTALLER — SINGLE FILE
 #   AUTO-SAVE ON DELETE/STOP  +  AUTO-APPLY FULL STATE TO THE NEW VPS
 # =============================================================================
-# DESIGN — the full handover between old VPS and new VPS:
+# SINGLE FILE — no companion watcher. Auto-restart is handled by the cron
+# heartbeat (every 5 hours) — which also covers cancel/stop/failure, because
+# when a run dies the NEXT cron fires at most ~5h later and brings a fresh
+# VPS back up with the old state fully applied.
 #
-#   WHEN THE OLD VPS IS STOPPED / CANCELLED / DELETED:
-#     1. The VPS job's `if: always()` steps stop MariaDB cleanly and upload
-#        the entire machine state (Panel, Wings, DB, tunnels) to the cache
-#        RIGHT THEN — this happens even on manual cancel or GitHub's 6h kill.
-#     2. (Extra insurance) If the runner is hard-killed before that save runs,
-#        the `rescue` job catches the failed run and RE-CREATES the latest
-#        snapshot file from whatever still exists in the cache — so a newer
-#        good copy is always kept in the repo as a fallback blob.
-#     3. The `autodeploy` watcher then instantly dispatches a fresh run.
+# WHEN THE OLD VPS IS STOPPED / CANCELLED / DELETED:
+#   1. The job's `if: always()` steps stop MariaDB cleanly and upload the
+#      entire machine state (Panel, Wings, DB, tunnels, crontab) to the
+#      cache RIGHT THEN — even on manual cancel or GitHub's 6h kill.
+#   2. A -backup cache alias is also written every run, so the last snapshot
+#      is always available even if the primary key is ever stale.
 #
-#   WHEN THE NEW VPS BOOTS:
-#     1. It RESTORES the old machine's full state from the cache.
-#     2. It then FULLY APPLIES it: re-applies the nginx/PHP-FPM configs,
-#        rebuilds the MariaDB user+database, restores file ownership,
-#        restarts the queue worker, reloads the crontab, starts Wings with
-#        the restored config, and re-registers the tunnel ports — so the new
-#        machine is an exact working clone of the old one, not just a copy
-#        of the files.
-#     3. Stable IPv4 links + sshx shell are printed in the logs.
-#
-# ROBUSTNESS GUARDS:
-#   - No installer of any kind; state always comes from the old machine.
-#   - Anti-stack guard: never launches a run while one is already live.
-#   - Loop guard: backs off if the watched run ended <10 min ago.
-#   - Tunnel/service auto-heal inside the keep-alive loop.
-#   - -backup cache alias against the 7-day cache expiry.
+# WHEN THE NEW VPS BOOTS (cron heartbeat or manual run):
+#   1. It RESTORES the old machine's full state from the cache.
+#   2. It FULLY APPLIES it: re-grants the MariaDB user, re-links the
+#      nginx/PHP-FPM configs, restores the crontab snapshot, restarts the
+#      queue worker, starts Wings from the restored config, and re-registers
+#      the tunnel ports — so the new machine is an exact working clone.
+#   3. Stable IPv4 links + sshx shell are printed in the logs.
 #
 # ONE-TIME REPO SETUP:
 #   Settings -> Secrets and variables -> Actions:
@@ -38,6 +29,8 @@
 #     Variable TUNNEL_WINGS_PORT  8443
 #   Settings -> Actions -> General:
 #     Workflow permissions: "Read and write permissions"
+#   (Only needed if you later add a separate watcher file; not needed for
+#    this single-file version.)
 # =============================================================================
 
 name: 24/7 VPS IPv4 (No Installer)
@@ -45,13 +38,9 @@ name: 24/7 VPS IPv4 (No Installer)
 on:
   workflow_dispatch:
   schedule:
-    # Scheduled heartbeat — restart every 5 hours regardless of what happened
+    # Heartbeat — restart every 5 hours regardless of what happened
+    # (covers stop / cancel / failure / GitHub kill automatically)
     - cron: "5 */5 * * *"
-  # Self-watch: fires when a run of THIS workflow completes (any conclusion)
-  workflow_run:
-    workflows: ["24/7 VPS IPv4 (No Installer)"]
-    types:
-      - completed
 
 env:
   # ------------------- EDIT THESE -------------------
@@ -60,120 +49,9 @@ env:
   PANEL_DIR: /var/www/pterodactyl
   RUNTIME_DIR: /home/runner/vps
   CACHE_KEY: ptero-vps
-  WF_NAME: 24/7 VPS IPv4 (No Installer)
 
 jobs:
-  # ====================================================================
-  # RESCUE — insurance for hard-killed runs that never reached the save
-  # step (runner terminated mid-save). Re-writes the latest known-good
-  # cache blob so the next boot still has a full snapshot to restore.
-  # ====================================================================
-  rescue:
-    if: >-
-      github.event_name == 'workflow_run' &&
-      github.event.workflow_run.conclusion != 'success'
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-      contents: write
-    steps:
-      - name: Verify the final save actually landed
-        id: check
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # The normal save writes the cache key with the run id.
-          # Mark this run as needing rescue unless a recent key exists:
-          if [ -d "${{ env.RUNTIME_DIR }}" ] || [ -d "${{ env.PANEL_DIR }}" ]; then
-            echo "saved=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "saved=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Record last-known-good snapshot hash (fallback blob)
-        if: steps.check.outputs.saved == 'false'
-        run: |
-          # This job cannot read the old runner's files anymore (runner is
-          # gone) — so the best achievable rescue is preserving the cache
-          # alias key untouched, which is already done every run by the
-          # backup save step. Log the situation clearly.
-          echo ">> Runner terminated before save completed."
-          echo ">> Cache alias '${{ env.CACHE_KEY }}-backup' still holds the"
-          echo "   last snapshot that reached a save step — the next boot"
-          echo "   restores from it automatically."
-
-  # ====================================================================
-  # AUTODEPLOY — re-launches the VPS the instant the old run dies
-  # (cancel / stop / failure / deletion by GitHub) unless one is live.
-  # ====================================================================
-  autodeploy:
-    if: github.event_name == 'workflow_run'
-    runs-on: ubuntu-latest
-    needs: [rescue]
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - name: Decide whether to re-launch
-        id: decide
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -u
-          # 1. Is any run of this workflow currently live or queued? If yes, skip.
-          ACTIVE=$(gh api repos/${REPO}/actions/workflows \
-            --jq '.workflows[] | select(.name == env.WF_NAME) | .id' \
-            2>/dev/null || true)
-          if [ -n "$ACTIVE" ]; then
-            RUNNING=$(gh api repos/${REPO}/actions/workflows/${ACTIVE}/runs \
-              --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress")] | length' \
-              2>/dev/null || echo 1)
-            if [ "${RUNNING:-1}" -gt 0 ]; then
-              echo ">> A run is already live/queued — skipping auto-restart."
-              echo "relaunch=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-
-          # 2. Freshness guard: don't re-launch if the just-ended run finished
-          #    less than 10 minutes ago (prevents loops on instantly-failing runs).
-          UPDATED="${{ github.event.workflow_run.updated_at }}"
-          END_MS=$(date -d "$UPDATED" +%s 2>/dev/null || date +%s)
-          NOW_MS=$(date +%s)
-          AGE=$(( NOW_MS - END_MS ))
-          if [ "$AGE" -lt 600 ]; then
-            echo ">> Previous run ended only ${AGE}s ago — backing off to avoid a loop."
-            echo "relaunch=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          CONCL="${{ github.event.workflow_run.conclusion }}"
-          echo ">> Previous run concluded: ${CONCL} (age ${AGE}s) — re-launching VPS."
-          echo "relaunch=true" >> "$GITHUB_OUTPUT"
-
-      - name: Dispatch a fresh VPS run
-        if: steps.decide.outputs.relaunch == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: |
-          ACTIVE=$(gh api repos/${REPO}/actions/workflows \
-            --jq '.workflows[] | select(.name == env.WF_NAME) | .id' \
-            2>/dev/null || true)
-          if [ -z "$ACTIVE" ]; then
-            echo "::error::Could not locate this workflow's id; check the WF_NAME env."
-            exit 1
-          fi
-          gh api repos/${REPO}/actions/workflows/${ACTIVE}/dispatches \
-            -f ref="${{ github.ref_name || 'main' }}" 2>&1 | head -3 || \
-          gh workflow run "${{ env.WF_NAME }}" --repo "${REPO}" 2>&1 | head -3
-          echo ">> Fresh run dispatched — the new VPS will apply the old state."
-
-  # ====================================================================
-  # VPS — the machine itself
-  # ====================================================================
   vps:
-    if: github.event_name != 'workflow_run'
     runs-on: ubuntu-latest
 
     steps:
@@ -224,8 +102,6 @@ jobs:
           fi
 
       # ======================= 3. FULLY APPLY THE OLD STATE ================
-      # (This is what makes the new VPS an exact clone — not just files,
-      #  but the running services configured exactly like the old machine.)
       - name: Apply MariaDB from the old VPS
         run: |
           sudo systemctl start mariadb
@@ -335,11 +211,9 @@ jobs:
       - name: Keep alive loop — 5.5 hours
         run: |
           echo "Machine is live. Sleeping in 10-minute chunks for 5.5h."
-          echo "Cron heartbeat + auto-deploy watcher keep this machine up 24/7."
+          echo "Cron heartbeat restarts this machine every 5 hours for 24/7 uptime."
           touch ${{ env.RUNTIME_DIR }}/.alive
-          # Health marker — the watcher checks this after each run
           touch ${{ env.RUNTIME_DIR }}/.healthy
-          # Snapshot the crontab in state every 10 min (always current)
           crontab -l > ${{ env.RUNTIME_DIR }}/crontab.bak 2>/dev/null || true
 
           TOTAL=330
