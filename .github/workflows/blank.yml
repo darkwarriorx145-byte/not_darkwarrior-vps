@@ -183,19 +183,31 @@ jobs:
             --to bore.pub \
             --secret "${{ secrets.TUNNEL_SECRET || 'githubactions' }}" \
             > /tmp/bore-panel.log 2>&1 &
+          PANEL_PID=$!
 
           nohup bore local ${{ vars.TUNNEL_WINGS_PORT || 8443 }} \
             --to bore.pub \
             --secret "${{ secrets.TUNNEL_SECRET || 'githubactions' }}" \
             > /tmp/bore-wings.log 2>&1 &
+          WINGS_PID=$!
 
           sleep 5
 
-          PANEL_PUB=$(grep -oP 'listening on bore\.pub:(\K[0-9]+' /tmp/bore-panel.log | head -1)
-          WINGS_PUB=$(grep -oP 'listening on bore\.pub:(\K[0-9]+' /tmp/bore-wings.log | head -1)
-          echo "TUNNEL_SECRET=${{ secrets.TUNNEL_SECRET || 'githubactions' }}" > ${{ env.RUNTIME_DIR }}/.tunnel
-          echo "TUNNEL_PANEL_PUBLIC=${PANEL_PUB:-${{ vars.TUNNEL_PANEL_PORT || 4430 }}}" >> ${{ env.RUNTIME_DIR }}/.tunnel
-          echo "TUNNEL_WINGS_PUBLIC=${WINGS_PUB:-${{ vars.TUNNEL_WINGS_PORT || 8443 }}}" >> ${{ env.RUNTIME_DIR }}/.tunnel
+          # Extract public ports with a simple awk that works in any shell
+          # (no -P grep — avoids regex parenthesis issues in the Actions shell).
+          PANEL_PUB=$(awk '/listening on bore.pub/ {print $NF}' /tmp/bore-panel.log | tr -cd '0-9' | head -1)
+          WINGS_PUB=$(awk '/listening on bore.pub/ {print $NF}' /tmp/bore-wings.log | tr -cd '0-9' | head -1)
+
+          # Write the tunnel reservation file as the RUNNER user (not sudo),
+          # so the next run can read/write it without permission errors.
+          {
+            echo "TUNNEL_SECRET=${{ secrets.TUNNEL_SECRET || 'githubactions' }}"
+            echo "TUNNEL_PANEL_PUBLIC=${PANEL_PUB:-${{ vars.TUNNEL_PANEL_PORT || 4430 }}}"
+            echo "TUNNEL_WINGS_PUBLIC=${WINGS_PUB:-${{ vars.TUNNEL_WINGS_PORT || 8443 }}}"
+            echo "TUNNEL_PANEL_PID=${PANEL_PID}"
+            echo "TUNNEL_WINGS_PID=${WINGS_PID}"
+          } > ${{ env.RUNTIME_DIR }}/.tunnel
+          echo "PIDs panel=${PANEL_PID} wings=${WINGS_PID}"
 
           echo "============================================================="
           echo "  PANEL (IPv4):  http://bore.pub:${PANEL_PUB:-${{ vars.TUNNEL_PANEL_PORT || 4430 }}}"
@@ -225,12 +237,27 @@ jobs:
              echo "* * * * * php ${{ env.PANEL_DIR }}/artisan schedule:run >> /dev/null 2>&1") | crontab -
             crontab -l > ${{ env.RUNTIME_DIR }}/crontab.bak 2>/dev/null || true
             sudo systemctl start php8.3-fpm redis-server nginx mariadb 2>/dev/null || true
-            pgrep -x bore >/dev/null || (
+            # Re-launch dead tunnels using their saved PIDs when possible,
+            # or fall back to spawning fresh ones (as the runner user).
+            if [ -f ${{ env.RUNTIME_DIR }}/.tunnel ]; then
               source ${{ env.RUNTIME_DIR }}/.tunnel 2>/dev/null
-              nohup bore local ${{ vars.TUNNEL_PANEL_PORT || 4430 }} --to bore.pub --secret "${{ secrets.TUNNEL_SECRET || 'githubactions' }}" > /tmp/bore-panel.log 2>&1 &
-              nohup bore local ${{ vars.TUNNEL_WINGS_PORT || 8443 }} --to bore.pub --secret "${{ secrets.TUNNEL_SECRET || 'githubactions' }}" > /tmp/bore-wings.log 2>&1 &
+              if [ -n "${TUNNEL_PANEL_PID:-}" ] && ! kill -0 "${TUNNEL_PANEL_PID}" 2>/dev/null; then
+                nohup bore local ${{ vars.TUNNEL_PANEL_PORT || 4430 }} --to bore.pub --secret "${TUNNEL_SECRET:-${{ secrets.TUNNEL_SECRET || 'githubactions' }}}" > /tmp/bore-panel.log 2>&1 &
+                TUNNEL_PANEL_PID=$!
+              fi
+              if [ -n "${TUNNEL_WINGS_PID:-}" ] && ! kill -0 "${TUNNEL_WINGS_PID}" 2>/dev/null; then
+                nohup bore local ${{ vars.TUNNEL_WINGS_PORT || 8443 }} --to bore.pub --secret "${TUNNEL_SECRET:-${{ secrets.TUNNEL_SECRET || 'githubactions' }}}" > /tmp/bore-wings.log 2>&1 &
+                TUNNEL_WINGS_PID=$!
+              fi
+              {
+                echo "TUNNEL_SECRET=${TUNNEL_SECRET:-${{ secrets.TUNNEL_SECRET || 'githubactions' }}}"
+                echo "TUNNEL_PANEL_PUBLIC=${TUNNEL_PANEL_PUBLIC:-${{ vars.TUNNEL_PANEL_PORT || 4430 }}}"
+                echo "TUNNEL_WINGS_PUBLIC=${TUNNEL_WINGS_PUBLIC:-${{ vars.TUNNEL_WINGS_PORT || 8443 }}}"
+                echo "TUNNEL_PANEL_PID=${TUNNEL_PANEL_PID:-}"
+                echo "TUNNEL_WINGS_PID=${TUNNEL_WINGS_PID:-}"
+              } > ${{ env.RUNTIME_DIR }}/.tunnel
               echo "[$(date)] bore tunnels restarted"
-            )
+            fi
             echo "[$(date)] keep-alive $((i * 10))min / ${TOTAL}min"
           done
           echo "Keep-alive done — saving state now."
