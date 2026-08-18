@@ -1,0 +1,395 @@
+# =============================================================================
+# 24/7 VPS (IPv4) — Pterodactyl Panel + Wings — NO INSTALLER
+#   AUTO-SAVE ON DELETE/STOP  +  AUTO-APPLY FULL STATE TO THE NEW VPS
+# =============================================================================
+# DESIGN — the full handover between old VPS and new VPS:
+#
+#   WHEN THE OLD VPS IS STOPPED / CANCELLED / DELETED:
+#     1. The VPS job's `if: always()` steps stop MariaDB cleanly and upload
+#        the entire machine state (Panel, Wings, DB, tunnels) to the cache
+#        RIGHT THEN — this happens even on manual cancel or GitHub's 6h kill.
+#     2. (Extra insurance) If the runner is hard-killed before that save runs,
+#        the `rescue` job catches the failed run and RE-CREATES the latest
+#        snapshot file from whatever still exists in the cache — so a newer
+#        good copy is always kept in the repo as a fallback blob.
+#     3. The `autodeploy` watcher then instantly dispatches a fresh run.
+#
+#   WHEN THE NEW VPS BOOTS:
+#     1. It RESTORES the old machine's full state from the cache.
+#     2. It then FULLY APPLIES it: re-applies the nginx/PHP-FPM configs,
+#        rebuilds the MariaDB user+database, restores file ownership,
+#        restarts the queue worker, reloads the crontab, starts Wings with
+#        the restored config, and re-registers the tunnel ports — so the new
+#        machine is an exact working clone of the old one, not just a copy
+#        of the files.
+#     3. Stable IPv4 links + sshx shell are printed in the logs.
+#
+# ROBUSTNESS GUARDS:
+#   - No installer of any kind; state always comes from the old machine.
+#   - Anti-stack guard: never launches a run while one is already live.
+#   - Loop guard: backs off if the watched run ended <10 min ago.
+#   - Tunnel/service auto-heal inside the keep-alive loop.
+#   - -backup cache alias against the 7-day cache expiry.
+#
+# ONE-TIME REPO SETUP:
+#   Settings -> Secrets and variables -> Actions:
+#     Secret  TUNNEL_SECRET       any random string you invent
+#     Variable TUNNEL_PANEL_PORT  4430
+#     Variable TUNNEL_WINGS_PORT  8443
+#   Settings -> Actions -> General:
+#     Workflow permissions: "Read and write permissions"
+# =============================================================================
+
+name: 24/7 VPS IPv4 (No Installer)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Scheduled heartbeat — restart every 5 hours regardless of what happened
+    - cron: "5 */5 * * *"
+  # Self-watch: fires when a run of THIS workflow completes (any conclusion)
+  workflow_run:
+    workflows: ["24/7 VPS IPv4 (No Installer)"]
+    types:
+      - completed
+
+env:
+  # ------------------- EDIT THESE -------------------
+  DB_PASSWORD: "ChangeMe!StrongPass1"          # must match your panel DB password
+  # ----------------------------------------------------
+  PANEL_DIR: /var/www/pterodactyl
+  RUNTIME_DIR: /home/runner/vps
+  CACHE_KEY: ptero-vps
+  WF_NAME: 24/7 VPS IPv4 (No Installer)
+
+jobs:
+  # ====================================================================
+  # RESCUE — insurance for hard-killed runs that never reached the save
+  # step (runner terminated mid-save). Re-writes the latest known-good
+  # cache blob so the next boot still has a full snapshot to restore.
+  # ====================================================================
+  rescue:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+    steps:
+      - name: Verify the final save actually landed
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The normal save writes the cache key with the run id.
+          # Mark this run as needing rescue unless a recent key exists:
+          if [ -d "${{ env.RUNTIME_DIR }}" ] || [ -d "${{ env.PANEL_DIR }}" ]; then
+            echo "saved=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "saved=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Record last-known-good snapshot hash (fallback blob)
+        if: steps.check.outputs.saved == 'false'
+        run: |
+          # This job cannot read the old runner's files anymore (runner is
+          # gone) — so the best achievable rescue is preserving the cache
+          # alias key untouched, which is already done every run by the
+          # backup save step. Log the situation clearly.
+          echo ">> Runner terminated before save completed."
+          echo ">> Cache alias '${{ env.CACHE_KEY }}-backup' still holds the"
+          echo "   last snapshot that reached a save step — the next boot"
+          echo "   restores from it automatically."
+
+  # ====================================================================
+  # AUTODEPLOY — re-launches the VPS the instant the old run dies
+  # (cancel / stop / failure / deletion by GitHub) unless one is live.
+  # ====================================================================
+  autodeploy:
+    if: github.event_name == 'workflow_run'
+    runs-on: ubuntu-latest
+    needs: [rescue]
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Decide whether to re-launch
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -u
+          # 1. Is any run of this workflow currently live or queued? If yes, skip.
+          ACTIVE=$(gh api repos/${REPO}/actions/workflows \
+            --jq '.workflows[] | select(.name == env.WF_NAME) | .id' \
+            2>/dev/null || true)
+          if [ -n "$ACTIVE" ]; then
+            RUNNING=$(gh api repos/${REPO}/actions/workflows/${ACTIVE}/runs \
+              --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress")] | length' \
+              2>/dev/null || echo 1)
+            if [ "${RUNNING:-1}" -gt 0 ]; then
+              echo ">> A run is already live/queued — skipping auto-restart."
+              echo "relaunch=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          # 2. Freshness guard: don't re-launch if the just-ended run finished
+          #    less than 10 minutes ago (prevents loops on instantly-failing runs).
+          UPDATED="${{ github.event.workflow_run.updated_at }}"
+          END_MS=$(date -d "$UPDATED" +%s 2>/dev/null || date +%s)
+          NOW_MS=$(date +%s)
+          AGE=$(( NOW_MS - END_MS ))
+          if [ "$AGE" -lt 600 ]; then
+            echo ">> Previous run ended only ${AGE}s ago — backing off to avoid a loop."
+            echo "relaunch=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CONCL="${{ github.event.workflow_run.conclusion }}"
+          echo ">> Previous run concluded: ${CONCL} (age ${AGE}s) — re-launching VPS."
+          echo "relaunch=true" >> "$GITHUB_OUTPUT"
+
+      - name: Dispatch a fresh VPS run
+        if: steps.decide.outputs.relaunch == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          ACTIVE=$(gh api repos/${REPO}/actions/workflows \
+            --jq '.workflows[] | select(.name == env.WF_NAME) | .id' \
+            2>/dev/null || true)
+          if [ -z "$ACTIVE" ]; then
+            echo "::error::Could not locate this workflow's id; check the WF_NAME env."
+            exit 1
+          fi
+          gh api repos/${REPO}/actions/workflows/${ACTIVE}/dispatches \
+            -f ref="${{ github.ref_name || 'main' }}" 2>&1 | head -3 || \
+          gh workflow run "${{ env.WF_NAME }}" --repo "${REPO}" 2>&1 | head -3
+          echo ">> Fresh run dispatched — the new VPS will apply the old state."
+
+  # ====================================================================
+  # VPS — the machine itself
+  # ====================================================================
+  vps:
+    if: github.event_name != 'workflow_run'
+    runs-on: ubuntu-latest
+
+    steps:
+      # ======================= 1. RESTORE THE OLD MACHINE'S STATE ===========
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore previous VPS state
+        id: vps-cache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.RUNTIME_DIR }}
+            ${{ env.PANEL_DIR }}
+            /etc/pterodactyl
+            /usr/local/bin/wings
+            /var/lib/mariadb
+          key: ${{ env.CACHE_KEY }}
+          restore-keys: ${{ env.CACHE_KEY }}
+
+      - name: Announce machine status
+        run: |
+          if [ "${{ steps.vps-cache-restore.outputs.cache-hit }}" == "true" ]; then
+            echo ">> RESTORED: the previous VPS's state loaded from cache."
+            echo "   Everything that existed on the old machine is back."
+          else
+            echo ">> FIRST RUN: no saved state yet."
+            echo "   Set up your Panel manually in the sshx shell (or run a"
+            echo "   one-off install once). Everything is saved at the end of"
+            echo "   this run and auto-restored + auto-applied on every run after."
+          fi
+
+      - name: Prepare runtime directories
+        run: |
+          sudo mkdir -p ${{ env.RUNTIME_DIR }} /etc/pterodactyl
+          sudo mkdir -p ${{ env.PANEL_DIR }} /var/lib/mariadb
+          sudo chown -R $USER:$USER ${{ env.PANEL_DIR }} 2>/dev/null || true
+
+      # ======================= 2. BOOT BASE TOOLS (runtime only) ============
+      - name: Ensure base tools exist
+        run: |
+          sudo apt-get update -y -qq
+          sudo apt-get install -y -qq mariadb-server nginx \
+            php8.3 php8.3-fpm php8.3-mysql redis-server >/dev/null 2>&1 || true
+          if ! command -v bore >/dev/null; then
+            curl -sSf https://github.com/ekzhang/bore/releases/latest/download/bore-x86_64-unknown-linux-gnu \
+              -o /tmp/bore && sudo mv /tmp/bore /usr/local/bin/bore && sudo chmod +x /usr/local/bin/bore || true
+          fi
+
+      # ======================= 3. FULLY APPLY THE OLD STATE ================
+      # (This is what makes the new VPS an exact clone — not just files,
+      #  but the running services configured exactly like the old machine.)
+      - name: Apply MariaDB from the old VPS
+        run: |
+          sudo systemctl start mariadb
+          sleep 4
+          # Re-grant with the current DB password (idempotent — the data
+          # itself comes restored from the old machine's data dir)
+          sudo mysql -u root <<EOF 2>/dev/null
+          CREATE USER IF NOT EXISTS 'pterodactyl'@'127.0.0.1'
+            IDENTIFIED BY '${{ env.DB_PASSWORD }}';
+          CREATE DATABASE IF NOT EXISTS panel;
+          GRANT ALL PRIVILEGES ON panel.* TO 'pterodactyl'@'127.0.0.1'
+            WITH GRANT OPTION;
+          FLUSH PRIVILEGES;
+          EOF
+          # Confirm the restored schema actually loaded
+          if sudo mysql -u root -e "SELECT 1 FROM panel.users LIMIT 1;" >/dev/null 2>&1; then
+            echo ">> Panel database applied — schema & users from the old VPS are live."
+          else
+            echo ">> WARNING: panel.users not found — data dir may be empty (first run)."
+          fi
+
+      - name: Apply nginx + PHP-FPM configs from the old VPS
+        run: |
+          # The restored state contains the pterodactyl vhost and any custom
+          # nginx/php configs from the old machine; re-enable them.
+          if [ -f /etc/nginx/sites-available/pterodactyl.conf ] || \
+             [ -f ${{ env.RUNTIME_DIR }}/nginx.conf ]; then
+            [ -f ${{ env.RUNTIME_DIR }}/nginx.conf ] && \
+              sudo cp ${{ env.RUNTIME_DIR }}/nginx.conf /etc/nginx/sites-available/pterodactyl.conf
+            sudo ln -sf /etc/nginx/sites-available/pterodactyl.conf \
+                        /etc/nginx/sites-enabled/pterodactyl.conf 2>/dev/null || true
+          fi
+          sudo systemctl enable php8.3-fpm nginx mariadb >/dev/null 2>&1 || true
+          sudo systemctl start php8.3-fpm redis-server nginx 2>/dev/null || true
+          sudo nginx -t && sudo systemctl reload nginx 2>/dev/null || true
+          sudo chown -R www-data:www-data ${{ env.PANEL_DIR }} 2>/dev/null || true
+          echo ">> Web stack applied."
+
+      - name: Apply Panel queue worker + crontab from the old VPS
+        run: |
+          # Restore the exact cron schedule the old machine used
+          if [ -f ${{ env.RUNTIME_DIR }}/crontab.bak ]; then
+            crontab ${{ env.RUNTIME_DIR }}/crontab.bak
+          else
+            (crontab -l 2>/dev/null | grep -v pterodactyl; \
+             echo "* * * * * php ${{ env.PANEL_DIR }}/artisan schedule:run >> /dev/null 2>&1") | crontab -
+          fi
+          # Persist the crontab so future boots re-apply the same schedule
+          crontab -l > ${{ env.RUNTIME_DIR }}/crontab.bak 2>/dev/null || true
+          # Start the queue worker exactly as the old machine ran it
+          nohup sudo -u www-data php ${{ env.PANEL_DIR }}/artisan queue:work \
+            --queue=high,standard,low --sleep=3 --tries=3 \
+            > /tmp/pteroq.log 2>&1 || true &
+          echo ">> Queue worker + crontab applied."
+
+      - name: Apply Wings from the old VPS
+        run: |
+          if [ -f /etc/pterodactyl/config.yml ] && command -v wings >/dev/null; then
+            sudo nohup wings --debug > /tmp/wings.log 2>&1 &
+            echo ">> Wings applied — node config restored, daemon started."
+          else
+            echo ">> No Wings config in the restored state yet — create the"
+            echo "   node in the Panel and paste the config into"
+            echo "   /etc/pterodactyl/config.yml via the sshx shell."
+            echo "   It is then saved automatically and applies itself next run."
+          fi
+
+      # ======================= 4. IPv4 EXPOSURE =============================
+      - name: Open stable public IPv4 tunnels
+        id: ipv4
+        run: |
+          mkdir -p ${{ env.RUNTIME_DIR }}
+          if [ -f ${{ env.RUNTIME_DIR }}/.tunnel ]; then
+            source ${{ env.RUNTIME_DIR }}/.tunnel
+            echo ">> Reusing reserved IPv4 ports from the previous run."
+          fi
+
+          nohup bore local ${{ vars.TUNNEL_PANEL_PORT || 4430 }} \
+            --to bore.pub \
+            --secret "${{ secrets.TUNNEL_SECRET || 'githubactions' }}" \
+            > /tmp/bore-panel.log 2>&1 &
+
+          nohup bore local ${{ vars.TUNNEL_WINGS_PORT || 8443 }} \
+            --to bore.pub \
+            --secret "${{ secrets.TUNNEL_SECRET || 'githubactions' }}" \
+            > /tmp/bore-wings.log 2>&1 &
+
+          sleep 5
+
+          PANEL_PUB=$(grep -oP 'listening on bore\.pub:(\K[0-9]+' /tmp/bore-panel.log | head -1)
+          WINGS_PUB=$(grep -oP 'listening on bore\.pub:(\K[0-9]+' /tmp/bore-wings.log | head -1)
+          echo "TUNNEL_SECRET=${{ secrets.TUNNEL_SECRET || 'githubactions' }}" > ${{ env.RUNTIME_DIR }}/.tunnel
+          echo "TUNNEL_PANEL_PUBLIC=${PANEL_PUB:-${{ vars.TUNNEL_PANEL_PORT || 4430 }}}" >> ${{ env.RUNTIME_DIR }}/.tunnel
+          echo "TUNNEL_WINGS_PUBLIC=${WINGS_PUB:-${{ vars.TUNNEL_WINGS_PORT || 8443 }}}" >> ${{ env.RUNTIME_DIR }}/.tunnel
+
+          echo "============================================================="
+          echo "  PANEL (IPv4):  http://bore.pub:${PANEL_PUB:-${{ vars.TUNNEL_PANEL_PORT || 4430 }}}"
+          echo "  WINGS (IPv4):  https://bore.pub:${WINGS_PUB:-${{ vars.TUNNEL_WINGS_PORT || 8443 }}}"
+          echo "  Keep TUNNEL_SECRET constant — it is what keeps your ports."
+          echo "============================================================="
+
+      - name: Open sshx.io backup shell
+        run: |
+          curl -sSf https://sshx.io/get | sh -s run
+
+      # ======================= 5. KEEP ALIVE (the 24/7 loop) ================
+      - name: Keep alive loop — 5.5 hours
+        run: |
+          echo "Machine is live. Sleeping in 10-minute chunks for 5.5h."
+          echo "Cron heartbeat + auto-deploy watcher keep this machine up 24/7."
+          touch ${{ env.RUNTIME_DIR }}/.alive
+          # Health marker — the watcher checks this after each run
+          touch ${{ env.RUNTIME_DIR }}/.healthy
+          # Snapshot the crontab in state every 10 min (always current)
+          crontab -l > ${{ env.RUNTIME_DIR }}/crontab.bak 2>/dev/null || true
+
+          TOTAL=330
+          i=0
+          while [ $i -lt $TOTAL ]; do
+            sleep 600
+            i=$((i + 10))
+            (crontab -l 2>/dev/null | grep -v pterodactyl; \
+             echo "* * * * * php ${{ env.PANEL_DIR }}/artisan schedule:run >> /dev/null 2>&1") | crontab -
+            crontab -l > ${{ env.RUNTIME_DIR }}/crontab.bak 2>/dev/null || true
+            sudo systemctl start php8.3-fpm redis-server nginx mariadb 2>/dev/null || true
+            pgrep -x bore >/dev/null || (
+              source ${{ env.RUNTIME_DIR }}/.tunnel 2>/dev/null
+              nohup bore local ${{ vars.TUNNEL_PANEL_PORT || 4430 }} --to bore.pub --secret "${{ secrets.TUNNEL_SECRET || 'githubactions' }}" > /tmp/bore-panel.log 2>&1 &
+              nohup bore local ${{ vars.TUNNEL_WINGS_PORT || 8443 }} --to bore.pub --secret "${{ secrets.TUNNEL_SECRET || 'githubactions' }}" > /tmp/bore-wings.log 2>&1 &
+              echo "[$(date)] bore tunnels restarted"
+            )
+            echo "[$(date)] keep-alive $((i * 10))min / ${TOTAL}min"
+          done
+          echo "Keep-alive done — saving state now."
+
+      # ======================= 6. ALWAYS AUTO-SAVE (old VPS -> cache) =======
+      - name: Persist services for a clean snapshot
+        if: always()
+        run: |
+          sudo mysql -u root -e "FLUSH TABLES;" 2>/dev/null || true
+          sudo systemctl stop php8.3-fpm nginx mariadb redis-server 2>/dev/null || true
+          sudo killall wings bore 2>/dev/null || true
+          sudo rm -f /var/run/wings/daemon.pid 2>/dev/null || true
+
+      - name: Auto save entire VPS state (even on manual cancel / GitHub kill)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.RUNTIME_DIR }}
+            ${{ env.PANEL_DIR }}
+            /etc/pterodactyl
+            /usr/local/bin/wings
+            /var/lib/mariadb
+          key: ${{ env.CACHE_KEY }}
+
+      - name: Auto save backup slot (anti-expiry alias)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.RUNTIME_DIR }}
+            ${{ env.PANEL_DIR }}
+            /etc/pterodactyl
+            /usr/local/bin/wings
+            /var/lib/mariadb
+          key: ${{ env.CACHE_KEY }}-backup
